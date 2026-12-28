@@ -1,0 +1,19 @@
+name: Slack Webhook Ping (임시)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send test message to Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "❌ secret 없음"; exit 1
+          fi
+          curl -sS -X POST -H 'Content-type: application/json' \
+            --data '{"text":"👋 Slack webhook ping"}' \
+            "$SLACK_WEBHOOK_URL"
