@@ -39,11 +39,12 @@ PRODUCT_HUNT_TOKEN = os.environ.get("PRODUCT_HUNT_TOKEN", "")
 RUN_PERIOD         = os.environ.get("RUN_PERIOD", "morning")
 SEEN_FILE          = os.environ.get("SEEN_FILE", "seen.json")
 SEEN_TTL_DAYS      = int(os.environ.get("SEEN_TTL_DAYS", "14"))
-TOP_N              = int(os.environ.get("TOP_N", "5"))           # Slack 발송 최대 개수
+TOP_N              = int(os.environ.get("TOP_N", "6"))           # Slack 발송 최대 개수
 PER_SOURCE_CAP     = int(os.environ.get("PER_SOURCE_CAP", "2"))  # 소스당 최대 개수 (다양성)
 
 KST        = timezone(timedelta(hours=9))
 HEADERS    = {"User-Agent": "AI-Trend-SlackBot/4.0"}
+SEEN: dict = {}  # main()에서 seen.json 내용으로 채움
 GEMINI_MODELS = [m.strip() for m in os.environ.get(
     "GEMINI_MODELS", "gemini-3.6-flash,gemini-3.5-flash-lite").split(",") if m.strip()]
 
@@ -105,8 +106,9 @@ def tier(text: str) -> int:
 def pick_quota(candidates: list[dict], quota: int = 3) -> list[dict]:
     """
     candidates: tier 필드가 붙은 아이템 리스트
-    TIER1 우선으로 quota개 선택. 부족하면 TIER2로 채움.
+    이미 처리한 글을 뺀 뒤 TIER1 우선으로 quota개 선택. 부족하면 TIER2로 채움.
     """
+    candidates = [x for x in candidates if not is_seen(x)]
     t1 = [x for x in candidates if x.get("tier") == 1]
     t2 = [x for x in candidates if x.get("tier") == 2]
     t0 = [x for x in candidates if x.get("tier") == 0]  # fallback
@@ -181,6 +183,11 @@ def save_seen(seen: dict) -> None:
             json.dump(seen, f, ensure_ascii=False, indent=2, sort_keys=True)
     except Exception as e:
         print(f"  ⚠️ seen.json 저장 실패: {e}")
+
+
+def is_seen(item: dict) -> bool:
+    title = normalize_title(item.get("title", ""))
+    return normalize_url(item.get("url", "")) in SEEN or bool(title and f"title:{title}" in SEEN)
 
 
 def dedup_items(items: list[dict], seen: dict) -> tuple[list[dict], int, int]:
@@ -284,7 +291,11 @@ def _fetch_rss(url: str, source: str, meta: str,
             err = getattr(feed, "bozo_exception", None)
             print(f"  ⚠️ {source} parse error: {err or 'no entries'}")
             return []
+        cutoff = datetime.now(timezone.utc) - timedelta(days=SEEN_TTL_DAYS)
         for entry in feed.entries[:limit]:
+            stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+            if stamp and datetime(*stamp[:6], tzinfo=timezone.utc) < cutoff:
+                continue
             title = (entry.get("title", "") or "").strip()
             link = (entry.get("link", "") or "").strip()
             desc = (entry.get("summary", "") or entry.get("description", "") or "").strip()
@@ -337,7 +348,7 @@ def fetch_hacker_news() -> list[dict]:
 
     # 점수 순 정렬 후 쿼터 선택
     candidates.sort(key=lambda x: x["score"], reverse=True)
-    out = pick_quota(candidates, quota=3)
+    out = pick_quota(candidates, quota=5)
     print(f"  → {len(out)}개 (TIER1: {sum(1 for x in out if x['tier']==1)}, TIER2: {sum(1 for x in out if x['tier']==2)})")
     return out
 
@@ -388,7 +399,7 @@ def fetch_product_hunt() -> list[dict]:
         # 기존 동작 유지: tier > 0인 항목만 채택
         candidates.extend([c for c in rss_cands if c["tier"] > 0])
 
-    out = pick_quota(candidates, quota=3)
+    out = pick_quota(candidates, quota=5)
     print(f"  → {len(out)}개 (TIER1: {sum(1 for x in out if x['tier']==1)}, TIER2: {sum(1 for x in out if x['tier']==2)})")
     return out
 
@@ -432,7 +443,7 @@ def fetch_github_trending() -> list[dict]:
     except Exception as e:
         print(f"  ⚠️ GitHub Trending: {e}")
 
-    out = pick_quota(candidates, quota=3)
+    out = pick_quota(candidates, quota=5)
     print(f"  → {len(out)}개 (TIER1: {sum(1 for x in out if x['tier']==1)}, TIER2: {sum(1 for x in out if x['tier']==2)})")
     return out
 
@@ -446,7 +457,7 @@ def fetch_geeknews() -> list[dict]:
         "https://feeds.feedburner.com/geeknews-feed",
         "GeekNews", "", is_korean=True, limit=50,
     )
-    out = pick_quota(cands, quota=3)
+    out = pick_quota(cands, quota=5)
     print(f"  → {len(out)}개")
     return out
 
@@ -460,7 +471,7 @@ def fetch_hf_blog() -> list[dict]:
         "https://huggingface.co/blog/feed.xml",
         "Hugging Face", "", is_korean=False, limit=20,
     )
-    out = pick_quota(cands, quota=2)
+    out = pick_quota(cands, quota=3)
     print(f"  → {len(out)}개")
     return out
 
@@ -474,7 +485,7 @@ def fetch_lobsters() -> list[dict]:
         "https://lobste.rs/t/ai.rss",
         "Lobsters", "", is_korean=False, limit=25,
     )
-    out = pick_quota(cands, quota=2)
+    out = pick_quota(cands, quota=4)
     print(f"  → {len(out)}개")
     return out
 
@@ -488,7 +499,7 @@ def fetch_devto() -> list[dict]:
         "https://dev.to/feed/tag/ai",
         "DEV.to", "", is_korean=False, limit=30,
     )
-    out = pick_quota(cands, quota=2)
+    out = pick_quota(cands, quota=4)
     print(f"  → {len(out)}개")
     return out
 
@@ -502,7 +513,7 @@ def fetch_kakao_tech() -> list[dict]:
         "https://tech.kakao.com/feed",
         "카카오 테크", "", is_korean=True, limit=20,
     )
-    out = pick_quota(cands, quota=1)
+    out = pick_quota(cands, quota=2)
     print(f"  → {len(out)}개")
     return out
 
@@ -678,7 +689,7 @@ def build_blocks(items: list[dict], headline: str, period: str) -> list[dict]:
     label = "오전" if period == "morning" else "오후"
     blocks: list[dict] = [{
         "type": "header",
-        "text": {"type": "plain_text", "text": f"AI 브리핑 · {now.month}월 {now.day}일({day}) {label}"},
+        "text": {"type": "plain_text", "text": f"🤖 AI 브리핑 · {now.month}월 {now.day}일({day}) {label}"},
     }]
     if headline:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": esc(headline)}})
@@ -700,7 +711,7 @@ def build_blocks(items: list[dict], headline: str, period: str) -> list[dict]:
 
 def send_to_slack(items: list[dict], headline: str, period: str) -> bool:
     ok = post_slack({
-        "text": headline or "AI 브리핑",
+        "text": f"🤖 {headline or 'AI 브리핑'}",
         "blocks": build_blocks(items, headline, period),
         "unfurl_links": False,
         "unfurl_media": False,
@@ -721,8 +732,8 @@ def main():
     print("=" * 55)
 
     # 0. 과거 발송 이력 로드
-    seen = load_seen()
-    print(f"📚 seen 이력: {len(seen)}개 (TTL {SEEN_TTL_DAYS}일)")
+    SEEN.update(load_seen())
+    print(f"📚 seen 이력: {len(SEEN)}개 (TTL {SEEN_TTL_DAYS}일)")
 
     # 1. 수집
     items: list[dict] = []
@@ -747,7 +758,7 @@ def main():
 
     # 2. 중복 제거 (소스 간 중복 + 과거 발송 이력)
     before = len(items)
-    items, cross_dup, hist_dup = dedup_items(items, seen)
+    items, cross_dup, hist_dup = dedup_items(items, SEEN)
     print(f"🧹 중복 제거: {before} → {len(items)}  "
           f"(소스 간 {cross_dup}, 과거 이력 {hist_dup})")
 
@@ -756,14 +767,20 @@ def main():
         return
 
     # 3. Gemini 단일 호출 — 필터링 + 중요도 + 번역 + 분석 한 번에
+    candidates = items
     try:
-        items, headline = gemini_process(items)
+        items, headline = gemini_process(candidates)
     except GeminiError as e:
         print(f"❌ Gemini 실패: {e}")
         notify_failure(str(e))
         sys.exit(1)
 
+    # 탈락한 글도 기록해서 다음 실행 때 자리를 차지하지 않게 함
+    passed = {id(x) for x in items}
+    mark_seen([x for x in candidates if id(x) not in passed], SEEN)
+
     if not items:
+        save_seen(SEEN)
         print("❌ 필터링 후 항목 없음. 종료.")
         return
 
@@ -782,9 +799,9 @@ def main():
         sys.exit(1)
 
     # 6. 발송된 항목을 seen.json에 기록
-    seen = mark_seen(items, seen)
-    save_seen(seen)
-    print(f"💾 seen.json 저장: {len(seen)}개 항목 보관")
+    mark_seen(items, SEEN)
+    save_seen(SEEN)
+    print(f"💾 seen.json 저장: {len(SEEN)}개 항목 보관")
 
 
 if __name__ == "__main__":
