@@ -28,7 +28,7 @@ import requests
 import feedparser
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse, urljoin
 
 # ─────────────────────────────────────────
 # 환경 설정
@@ -363,7 +363,7 @@ def fetch_product_hunt() -> list[dict]:
     if PRODUCT_HUNT_TOKEN:
         try:
             q = """{ posts(first:30, order:VOTES) {
-                edges { node { name tagline url votesCount commentsCount } }
+                edges { node { name tagline url votesCount commentsCount thumbnail { url } } }
             }}"""
             resp = requests.post(
                 "https://api.producthunt.com/v2/api/graphql",
@@ -384,6 +384,7 @@ def fetch_product_hunt() -> list[dict]:
                         "score": p["votesCount"],
                         "comments_url": p["url"],
                         "meta": f"{p['votesCount']:,}표",
+                        "image": (p.get("thumbnail") or {}).get("url") or "",
                         "tier": t,
                     })
         except Exception as e:
@@ -668,11 +669,74 @@ def esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def post_slack(payload: dict) -> bool:
+SOURCE_EMOJI = {
+    "Hacker News": "🟠", "Product Hunt": "🔴", "GitHub Trending": "⚫", "Hugging Face": "🤗",
+    "Lobsters": "🦞", "DEV.to": "🟪", "GeekNews": "🟢", "카카오 테크": "🟨",
+}
+TIER_BADGE = {1: "🔧 개발도구", 2: "🌐 AI 전반"}
+SLACK_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/gif"}
+
+
+def page_image(page: str, base_url: str) -> str:
+    """HTML의 og:image / twitter:image 주소."""
+    found = {}
+    for tag in re.findall(r"<meta\b[^>]*>", page, re.I):
+        attrs = {k.lower(): a or b for k, a, b in
+                 re.findall(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag)}
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        if attrs.get("content"):
+            found.setdefault(key, html.unescape(attrs["content"]).strip())
+    image = found.get("og:image") or found.get("twitter:image") or ""
+    return urljoin(base_url, image) if image else ""
+
+
+def image_problem(url: str) -> str:
+    """Slack이 표시할 수 있는 공개 이미지면 "", 아니면 이유."""
+    if not url:
+        return "대표 이미지 없음"
+    if not url.startswith("https://") or len(url) > 3000:
+        return "지원하지 않는 주소"
+    with requests.get(url, headers=HEADERS, timeout=8, stream=True) as resp:
+        kind = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if resp.status_code != 200:
+            return f"이미지 HTTP {resp.status_code}"
+        return "" if kind in SLACK_IMAGE_TYPES else f"지원하지 않는 형식 {kind}"
+
+
+def attach_images(items: list[dict]) -> None:
+    """기사마다 대표 이미지를 붙임. 못 찾거나 같은 이미지가 겹치면 비워 둠."""
+    used = set()
+    for item in items:
+        image = item.pop("image", "")
+        problem = ""
+        try:
+            if not image:
+                with requests.get(item["url"], headers=HEADERS, timeout=8, stream=True) as resp:
+                    if resp.status_code == 200:
+                        page = b""
+                        for chunk in resp.iter_content(65_536):
+                            page += chunk
+                            if len(page) > 500_000:
+                                break
+                        image = page_image(page.decode("utf-8", "replace"), resp.url)
+                    else:
+                        problem = f"페이지 HTTP {resp.status_code}"
+            problem = problem or ("다른 기사와 같은 이미지" if image in used else image_problem(image))
+        except (requests.RequestException, ValueError) as e:
+            problem = type(e).__name__
+        if problem:
+            print(f"  ℹ️ 이미지 제외 ({item['source']}): {problem}")
+        else:
+            item["image"] = image
+            used.add(image)
+    print(f"🖼️ 이미지: {len(used)}/{len(items)}개")
+
+
+def post_slack(payload: dict) -> int:
     resp = requests.post(SLACK_WEBHOOK_URL, json=payload, timeout=10)
     if resp.status_code != 200:
         print(f"❌ Slack 실패: {resp.status_code} — {resp.text}")
-    return resp.status_code == 200
+    return resp.status_code
 
 
 def notify_failure(reason: str) -> None:
@@ -683,7 +747,8 @@ def notify_failure(reason: str) -> None:
     post_slack({"text": f"⚠️ *AI 트렌드 봇: 번역·분석 실패로 이번 브리핑을 건너뜁니다*\n{reason}{run_url}"})
 
 
-def build_blocks(items: list[dict], headline: str, period: str) -> list[dict]:
+def build_blocks(items: list[dict], headline: str, period: str, images: bool = True) -> list[dict]:
+    """이미지가 있는 첫 기사는 크게, 나머지는 오른쪽 썸네일로 표시."""
     now = datetime.now(KST)
     day = "월화수목금토일"[now.weekday()]
     label = "오전" if period == "morning" else "오후"
@@ -695,30 +760,49 @@ def build_blocks(items: list[dict], headline: str, period: str) -> list[dict]:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": esc(headline)}})
     blocks.append({"type": "divider"})
 
+    hero = next((x for x in items if x.get("image")), None) if images else None
     for item in items:
-        text = f"*<{item['url']}|{esc(item['title_ko'])}>*"
+        emoji = SOURCE_EMOJI.get(item["source"], "⚪")
+        badge = TIER_BADGE.get(item.get("tier"), TIER_BADGE[2])
+        lines = [f"{emoji} *[{item['source']}]*  `{badge}`",
+                 f"*<{item['url']}|{esc(item['title_ko'])}>*"]
         if item.get("summary"):
-            text += f"\n{esc(item['summary'])}"
-        source = [item["source"]]
-        if item.get("meta"):
-            source.append(item["meta"])
+            lines.append(esc(item["summary"]))
+        section = {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}}
+        blocks.append(section)
+
+        if images and item.get("image"):
+            image = {"type": "image", "image_url": item["image"], "alt_text": item["title_ko"][:200]}
+            if item is hero:
+                blocks.append(image)
+            else:
+                section["accessory"] = image
+
+        extra = [item["meta"]] if item.get("meta") else []
         if item["comments_url"] != item["url"]:
-            source.append(f"<{item['comments_url']}|토론>")
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
-        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": "  ·  ".join(source)}]})
+            extra.append(f"<{item['comments_url']}|💬 토론>")
+        if extra:
+            blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": "  ·  ".join(extra)}]})
+        blocks.append({"type": "divider"})
     return blocks
 
 
 def send_to_slack(items: list[dict], headline: str, period: str) -> bool:
-    ok = post_slack({
+    attach_images(items)
+    payload = {
         "text": f"🤖 {headline or 'AI 브리핑'}",
         "blocks": build_blocks(items, headline, period),
         "unfurl_links": False,
         "unfurl_media": False,
-    })
-    if ok:
+    }
+    status = post_slack(payload)
+    if status == 400 and any(x.get("image") for x in items):
+        print("  ↩️ 이미지를 빼고 다시 전송")
+        payload["blocks"] = build_blocks(items, headline, period, images=False)
+        status = post_slack(payload)
+    if status == 200:
         print(f"✅ Slack 전송 완료! ({len(items)}개)")
-    return ok
+    return status == 200
 
 
 # ══════════════════════════════════════════
