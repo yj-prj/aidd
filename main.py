@@ -44,7 +44,7 @@ KST        = timezone(timedelta(hours=9))
 HEADERS    = {"User-Agent": "AI-Trend-SlackBot/4.0"}
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models"
-    "/gemini-2.5-flash:generateContent"  # Flash Lite — RPM 여유 / 번역·분석 용도 충분
+    "/gemini-2.5-flash:generateContent"  # 2.5 Flash — 품질 업그레이드 (thinking 기본 ON)
 )
 
 # ─────────────────────────────────────────
@@ -568,9 +568,15 @@ def call_gemini(prompt: str) -> str:
             resp = requests.post(
                 GEMINI_URL,
                 params={"key": GEMINI_API_KEY},
-                json={"contents": [{"parts": [{"text": prompt}]}]},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {
+                        # 2.5 Flash는 thinking 기본 ON — 품질은 살리되 응답 안정성 위해 예산 제한
+                        "thinkingConfig": {"thinkingBudget": 2048},
+                    },
+                },
                 headers={"Content-Type": "application/json"},
-                timeout=60,
+                timeout=90,
             )
         except requests.RequestException as e:
             last_status = f"network: {e}"
@@ -580,7 +586,18 @@ def call_gemini(prompt: str) -> str:
             continue
 
         if resp.status_code == 200:
-            return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            # 2.5 Flash 응답은 thought part + text part로 분리될 수 있음 — thought는 건너뛰고 실제 답변만 추출
+            text = next(
+                (p.get("text", "") for p in parts if p.get("text") and not p.get("thought")),
+                "",
+            )
+            if not text:
+                last_status = "empty text (all parts were thought)"
+                print(f"  ⚠️ {last_status} → 재시도 ({attempt+1}/3)")
+                time.sleep(5)
+                continue
+            return text.strip()
 
         if resp.status_code == 429:
             retry_after_hdr = resp.headers.get("Retry-After", "").strip()
@@ -867,7 +884,7 @@ def send_to_slack(items: list[dict], analysis: str, one_liner: str, period: str)
             "text": (
                 "📡 *해외*: HN · ProductHunt · GitHub · Reddit · HuggingFace · Lobsters · DEV.to  "
                 "*국내*: GeekNews · Velog · 요즘IT · 카카오  "
-                "|  🤖 필터링·분석·번역: Gemini 2.0 Flash"
+                "|  🤖 필터링·분석·번역: Gemini 2.5 Flash"
             )}],
     })
 
