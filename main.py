@@ -44,7 +44,7 @@ KST        = timezone(timedelta(hours=9))
 HEADERS    = {"User-Agent": "AI-Trend-SlackBot/4.0"}
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models"
-    "/gemini-2.0-flash-lite:generateContent"  # Flash Lite — RPM 여유 / 번역·분석 용도 충분
+    "/gemini-2.5-flash:generateContent"  # Flash Lite — RPM 여유 / 번역·분석 용도 충분
 )
 
 # ─────────────────────────────────────────
